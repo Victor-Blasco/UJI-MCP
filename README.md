@@ -163,6 +163,34 @@ python gtasks_server.py add "Estudiar examen parcial" --due 2026-11-20
 ## 🔒 Privacidad y Seguridad
 * **100% Local:** Ningún token ni contraseña sale de tu ordenador ni pasa por ningún servidor intermedio.
 * **Token persistente:** Utiliza la API oficial de Web Services de Moodle Mobile de la UJI, evitando tener que repetir el login de 2FA continuamente.
+* **Descargas restringidas:** Solo se descargan archivos por HTTPS desde el Aula Virtual y desde exportaciones de Google Docs, Slides, Drive y Colab. Cualquier otra URL se bloquea.
+* **Modo solo lectura:** Define `UJI_MCP_READONLY=1` en la configuración del cliente MCP (`"env": {"UJI_MCP_READONLY": "1"}`) y el modelo solo tendrá herramientas de consulta. Se desactivan las descargas, la sincronización con Google Tasks y cualquier escritura en Google Tasks (crear, editar, completar y borrar). La CLI no se ve afectada si no defines la variable.
+
+---
+
+## 🛡️ Modelo de Amenazas (Threat Model)
+
+Al exponer herramientas de Moodle y Google Tasks a un LLM, existen riesgos específicos que se mitigan por diseño:
+
+| Amenaza | Vector de ataque | Mitigación implementada |
+|---|---|---|
+| **Prompt Injection indirecto** | Un aviso en un foro o el enunciado de una tarea contiene instrucciones maliciosas dirigidas al LLM para borrar tareas o descargar archivos. | Modo `UJI_MCP_READONLY=1` que elimina del servidor MCP todas las herramientas de escritura (`download_course_file`, `sync_assignments_to_gtasks`, `create/update/complete/delete_task`). |
+| **SSRF / Descarga arbitraria** | El modelo invoca `download_course_file` con una URL externa o HTTP sin cifrar para exfiltrar el token o bajar archivos no confiables. | `_validate_download_url` exige HTTPS y restringe el host a `ALLOWED_DOWNLOAD_HOSTS` (Moodle UJI y exportaciones de Google). El `wstoken` solo se adjunta si el host coincide exactamente con `MOODLE_HOST`. |
+| **Path Traversal** | Nombres de archivo manipulados (`../../...`) para sobrescribir ficheros fuera de la carpeta de la asignatura. | `_sanitize_filename` limpia separadores y caracteres inválidos, y `target_path.is_relative_to(target_dir)` verifica la ruta resuelta antes de escribir en disco. |
+| **Exposición de credenciales locales** | Lectura de tokens por otros usuarios del sistema o fuga en memoria durante la validación. | `aulavirtual_token.json` se guarda con permisos `0600` (propietario) y `_verify_and_save_token` valida candidatos pasándolos por parámetro sin escribirlos en `os.environ`. |
+
+> **Limitaciones conocidas:** la API de Moodle Mobile exige enviar `wstoken` como parámetro de consulta al descargar ficheros (`pluginfile.php`), y el asistente de login levanta un puente HTTP temporal en `127.0.0.1` únicamente mientras dura el inicio de sesión interactivo.
+
+---
+
+## 🧪 Tests
+
+La suite de tests unitarios (seguridad, validación de URLs, sanitización de rutas, autenticación, caché de cursos y modo solo lectura) utiliza `pytest`:
+
+```bash
+pip install pytest
+pytest -v
+```
 
 
 ---

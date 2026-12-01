@@ -38,6 +38,9 @@ DEFAULT_TOKEN_PATH = Path(
     os.environ.get("GTASKS_TOKEN_PATH", BASE_DIR / "token.json")
 )
 
+# Con UJI_MCP_READONLY=1 el servidor MCP solo expone herramientas de lectura
+READ_ONLY = os.environ.get("UJI_MCP_READONLY") == "1"
+
 if _MCPServer:
     mcp = _MCPServer("google-tasks")
 else:
@@ -317,12 +320,11 @@ def delete_task(task_id: str, tasklist_id: str = "@default") -> dict[str, str]:
 
 if mcp:
     mcp.tool()(list_tasklists)
-    mcp.tool()(create_tasklist)
     mcp.tool()(list_tasks)
-    mcp.tool()(create_task)
-    mcp.tool()(update_task)
-    mcp.tool()(complete_task)
-    mcp.tool()(delete_task)
+
+    if not READ_ONLY:
+        for write_tool in (create_tasklist, create_task, update_task, complete_task, delete_task):
+            mcp.tool()(write_tool)
 
 
 def _cli() -> None:

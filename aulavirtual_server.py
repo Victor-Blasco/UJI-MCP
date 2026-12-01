@@ -39,6 +39,17 @@ except ImportError:
 
 MOODLE_BASE_URL = os.environ.get("MOODLE_BASE_URL", "https://aulavirtual.uji.es").rstrip("/")
 REST_ENDPOINT = f"{MOODLE_BASE_URL}/webservice/rest/server.php"
+MOODLE_HOST = urllib.parse.urlparse(MOODLE_BASE_URL).hostname
+
+# Únicos hosts desde los que se permite descargar archivos (Moodle y exportaciones de Google)
+ALLOWED_DOWNLOAD_HOSTS = {MOODLE_HOST, "docs.google.com", "drive.google.com", "colab.research.google.com"}
+
+# Con UJI_MCP_READONLY=1 el servidor MCP no expone herramientas que escriben (descargas, Google Tasks)
+READ_ONLY = os.environ.get("UJI_MCP_READONLY") == "1"
+
+# Caché en memoria de list_courses() para no repetir peticiones y búsquedas en disco
+COURSES_CACHE_TTL = 300
+_courses_cache: tuple[float, list[dict[str, Any]]] | None = None
 
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = Path(os.environ.get("MOODLE_TOKEN_FILE", BASE_DIR / "aulavirtual_token.json"))
@@ -161,6 +172,8 @@ def get_token() -> str:
 
 def save_token(token: str, user_info: dict[str, Any] | None = None) -> None:
     """Guarda el wstoken con permisos de lectura exclusivos para el propietario (0600)."""
+    global _courses_cache
+    _courses_cache = None
     payload = {
         "token": token.strip(),
         "siteurl": MOODLE_BASE_URL,
@@ -176,14 +189,21 @@ def save_token(token: str, user_info: dict[str, Any] | None = None) -> None:
     logger.info("Token guardado correctamente en %s para usuario %s", TOKEN_FILE, (user_info or {}).get("username"))
 
 
-def _validate_moodle_url(url: str) -> None:
-    """Verifica que una URL pertenezca estrictamente al dominio HTTPS del Aula Virtual para no exponer el token."""
+def _validate_download_url(url: str) -> None:
+    """Verifica que una URL sea HTTPS y de un host permitido (Aula Virtual o exportaciones de Google).
+
+    Args:
+        url: URL que se pretende descargar.
+
+    Raises:
+        ValueError: Si el esquema no es HTTPS o el host no está en ALLOWED_DOWNLOAD_HOSTS.
+    """
     parsed = urllib.parse.urlparse(url)
-    expected_host = urllib.parse.urlparse(MOODLE_BASE_URL).netloc.lower()
-    if parsed.scheme.lower() != "https" or parsed.netloc.lower() != expected_host:
-        logger.error("Intento de acceso a URL externa bloqueado: %s", url)
+    if parsed.scheme.lower() != "https" or parsed.hostname not in ALLOWED_DOWNLOAD_HOSTS:
+        logger.error("Intento de descarga desde URL no permitida: %s", url)
         raise ValueError(
-            f"URL bloqueada por seguridad: '{url}'. Solo se permiten descargas desde https://{expected_host}/"
+            f"URL bloqueada por seguridad: '{url}'. Solo se permiten descargas HTTPS desde: "
+            f"{', '.join(sorted(ALLOWED_DOWNLOAD_HOSTS))}"
         )
 
 
@@ -214,11 +234,16 @@ def _flatten_params(data: dict[str, Any], prefix: str = "") -> dict[str, str]:
     return out
 
 
-def call_moodle_api(wsfunction: str, **kwargs) -> Any:
-    """Realiza una petición a la API REST de Moodle con trazabilidad de tiempos y errores."""
-    token = get_token()
+def call_moodle_api(wsfunction: str, _token: str | None = None, **kwargs) -> Any:
+    """Realiza una petición a la API REST de Moodle con trazabilidad de tiempos y errores.
+
+    Args:
+        wsfunction: Nombre de la función de Web Services de Moodle.
+        _token: Token a usar en lugar del guardado (solo para validar un token candidato).
+        **kwargs: Parámetros de la función de Moodle.
+    """
     params = {
-        "wstoken": token,
+        "wstoken": _token or get_token(),
         "wsfunction": wsfunction,
         "moodlewsrestformat": "json",
     }
@@ -320,6 +345,8 @@ def get_user_profile() -> dict[str, Any]:
 def list_courses() -> list[dict[str, Any]]:
     """Lista todas las asignaturas matriculadas del usuario en la UJI.
 
+    El resultado se cachea COURSES_CACHE_TTL segundos y se invalida al guardar un token nuevo.
+
     Returns:
         list[dict[str, Any]]: Lista de asignaturas con id, shortname, fullname, code,
             clean_name, local_directory y url directa de acceso.
@@ -327,6 +354,10 @@ def list_courses() -> list[dict[str, Any]]:
     Raises:
         RuntimeError: Si no se pueden obtener las matriculaciones desde Moodle.
     """
+    global _courses_cache
+    if _courses_cache and time.monotonic() - _courses_cache[0] < COURSES_CACHE_TTL:
+        return _courses_cache[1]
+
     profile = get_user_profile()
     userid = profile["userid"]
     raw_courses = call_moodle_api("core_enrol_get_users_courses", userid=userid)
@@ -350,6 +381,8 @@ def list_courses() -> list[dict[str, Any]]:
             "suggested_directory": str(local_dir),
             "url": f"{MOODLE_BASE_URL}/course/view.php?id={cid}",
         })
+
+    _courses_cache = (time.monotonic(), results)
     return results
 
 
@@ -593,11 +626,11 @@ def download_course_file(
         dict[str, str]: Diccionario con status ('success'), saved_path, filesize_bytes y subfolder.
 
     Raises:
-        ValueError: Si la ruta de destino es insegura o intenta Path Traversal.
+        ValueError: Si la URL no es de un host permitido o la ruta de destino es insegura.
         requests.RequestException: Si falla la descarga por problemas de red o HTTP.
     """
+    _validate_download_url(file_url)
     clean_filename = _sanitize_filename(filename)
-    token = None
     download_url = file_url
 
     # Detección inteligente de recursos de Google (Slides, Drive, Colab, Docs)
@@ -625,15 +658,9 @@ def download_course_file(
         if not clean_filename.lower().endswith(".pdf"):
             clean_filename += ".pdf"
         clean_filename = _sanitize_filename(clean_filename)
-    else:
-        parsed = urllib.parse.urlparse(file_url)
-        expected_host = urllib.parse.urlparse(MOODLE_BASE_URL).netloc.lower()
-        if parsed.netloc.lower() == expected_host:
-            token = get_token()
-            sep = "&" if "?" in file_url else "?"
-            download_url = f"{file_url}{sep}token={token}"
-        else:
-            download_url = file_url
+    elif urllib.parse.urlparse(file_url).hostname == MOODLE_HOST:
+        sep = "&" if "?" in file_url else "?"
+        download_url = f"{file_url}{sep}token={get_token()}"
 
     target_root = get_workspace_root()
     if course_id_or_code:
@@ -833,7 +860,11 @@ def check_new_materials(course_id_or_code: str = "", download: bool = False) -> 
 
     Raises:
         RuntimeError: Si falla la obtención de contenidos del curso.
+        PermissionError: Si se pide descargar con UJI_MCP_READONLY=1 activo.
     """
+    if download and READ_ONLY:
+        raise PermissionError("Modo solo lectura (UJI_MCP_READONLY=1): la descarga está deshabilitada.")
+
     courses = list_courses()
     if course_id_or_code:
         cid = resolve_course_id(course_id_or_code)
@@ -942,18 +973,23 @@ def get_notifications(unread_only: bool = True, limit: int = 20) -> dict[str, An
 
 
 if mcp:
-    mcp.tool()(get_user_profile)
-    mcp.tool()(list_courses)
-    mcp.tool()(get_course_contents)
-    mcp.tool()(get_assignments)
-    mcp.tool()(get_submission_status)
-    mcp.tool()(get_upcoming_deadlines)
-    mcp.tool()(get_course_announcements)
-    mcp.tool()(download_course_file)
-    mcp.tool()(sync_assignments_to_gtasks)
-    mcp.tool()(get_grades)
-    mcp.tool()(check_new_materials)
-    mcp.tool()(get_notifications)
+    for read_tool in (
+        get_user_profile,
+        list_courses,
+        get_course_contents,
+        get_assignments,
+        get_submission_status,
+        get_upcoming_deadlines,
+        get_course_announcements,
+        get_grades,
+        check_new_materials,
+        get_notifications,
+    ):
+        mcp.tool()(read_tool)
+
+    if not READ_ONLY:
+        mcp.tool()(download_course_file)
+        mcp.tool()(sync_assignments_to_gtasks)
 
 
 def register_protocol_handler() -> bool:
@@ -1188,8 +1224,7 @@ def process_auth_input(raw_input: str) -> None:
 def _verify_and_save_token(token: str) -> None:
     """Valida un wstoken contra la API y lo guarda si es correcto."""
     token = token.strip()
-    os.environ["MOODLE_TOKEN"] = token
-    info = call_moodle_api("core_webservice_get_site_info")
+    info = call_moodle_api("core_webservice_get_site_info", _token=token)
     save_token(token, info)
     print(f"\n[OK] Autenticación completada con éxito para: {info.get('fullname')} ({info.get('username')})")
     print(f"Token permanente guardado en: {TOKEN_FILE}")
@@ -1200,7 +1235,7 @@ def login_flow_from_cookie(cookie_val: str) -> None:
     cookie_val = cookie_val.strip()
     logger.info("Intercambiando cookie MoodleSessionaulavirtualuji (len=%d) en launch.php...", len(cookie_val))
     session = requests.Session()
-    session.cookies.set("MoodleSessionaulavirtualuji", cookie_val, domain="aulavirtual.uji.es")
+    session.cookies.set("MoodleSessionaulavirtualuji", cookie_val, domain=MOODLE_HOST)
     passport = str(int(time.time()))
     url = f"{MOODLE_BASE_URL}/admin/tool/mobile/launch.php?service=moodle_mobile_app&passport={passport}"
 
